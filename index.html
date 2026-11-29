@@ -426,6 +426,7 @@
 
         let nbaEvents = [];
         let autoRefreshTimer = null;
+        let appPushWatchTimer = null;
         let pushActive = false;
         let activeTab = 'games';
         let swRegistration = null;
@@ -736,7 +737,7 @@
                     });
                     await saveSubscriptionToSupabase(subscription);
                     updatePushUi(true);
-                    evaluateAllNbaPushes(nbaEvents);
+                    await runAppScoreboardPushCheck();
                 } catch (err) {
                     console.error("Push-Abo fehlgeschlagen:", err);
                     alert("Push-Abo konnte nicht erstellt werden.");
@@ -774,19 +775,39 @@
             return true;
         }
 
+        function isGameHalftime(event) {
+            const statusType = event.status?.type || {};
+            const statusName = String(statusType.name || "");
+            const shortDetail = String(statusType.shortDetail || "");
+            const period = Number(event.status?.period || 0);
+            const clock = String(event.status?.displayClock || "");
+
+            return (
+                statusType.state === "in" &&
+                (
+                    statusName === "STATUS_HALFTIME" ||
+                    shortDetail.toLowerCase().includes("half") ||
+                    (period === 2 && (clock === "0.0" || clock === "0:00"))
+                )
+            );
+        }
+
+        function isGameFinal(event) {
+            const statusType = event.status?.type || {};
+            const statusName = String(statusType.name || "");
+            return Boolean(statusType.completed) || statusType.state === "post" || statusName.includes("FINAL");
+        }
+
         async function evaluateAllNbaPushes(events) {
             if (!pushActive || !supabaseClient || !Array.isArray(events)) return;
 
             for (const event of events) {
                 const statusType = event.status?.type || {};
-                const statusName = String(statusType.name || "");
                 const shortDetail = String(statusType.shortDetail || "");
+                const period = Number(event.status?.period || 0);
 
-                const isHalftime =
-                    statusType.state === "in" &&
-                    (statusName === "STATUS_HALFTIME" || shortDetail.toLowerCase().includes("half"));
-
-                const isFinal = Boolean(statusType.completed) || statusType.state === "post";
+                const isHalftime = isGameHalftime(event);
+                const isFinal = isGameFinal(event);
 
                 if (!isHalftime && !isFinal) continue;
 
@@ -801,7 +822,8 @@
                 const homeScore = home.score ?? "0";
 
                 const phase = isFinal ? "final" : "halftime";
-                const detail = isFinal ? (shortDetail || "Final") : "Halbzeit";
+                const otSuffix = isFinal && period > 4 ? ` (${period - 4}OT)` : "";
+                const detail = isFinal ? `${shortDetail || "Final"}${otSuffix}` : "Halbzeit";
                 const eventKey = `nba_${phase}_${event.id}_${awayScore}-${homeScore}`;
 
                 const shouldSend = await claimFinalEventOnce(eventKey);
@@ -828,6 +850,53 @@
                     console.error("Edge Function Invoke fehlgeschlagen:", err);
                 }
             }
+        }
+
+        // Prüft aktuelle & gestrige ESPN-Spiele direkt in der App (beim Öffnen & im laufenden Betrieb)
+        async function runAppScoreboardPushCheck() {
+            if (!pushActive || !supabaseClient) return;
+            try {
+                const todayEspn = getRelativeIsoDate(0).replace(/-/g, "");
+                const yesterdayEspn = getRelativeIsoDate(-1).replace(/-/g, "");
+
+                const datesToCheck = Array.from(new Set([
+                    todayEspn,
+                    yesterdayEspn,
+                    (currentSelectedDateStr || "").replace(/-/g, "")
+                ].filter(Boolean)));
+
+                const responses = await Promise.all(
+                    datesToCheck.map(d =>
+                        fetch(`https://site.api.espn.com/apis/site/v2/sports/basketball/nba/scoreboard?dates=${d}`)
+                            .then(r => r.ok ? r.json() : { events: [] })
+                            .catch(() => ({ events: [] }))
+                    )
+                );
+
+                const mergedEvents = [];
+                const seenIds = new Set();
+                for (const resData of responses) {
+                    for (const ev of (resData.events || [])) {
+                        if (ev?.id && !seenIds.has(ev.id)) {
+                            seenIds.add(ev.id);
+                            mergedEvents.push(ev);
+                        }
+                    }
+                }
+
+                await evaluateAllNbaPushes(mergedEvents);
+            } catch (err) {
+                console.error("Fehler beim App-Push-Check (HZ & Ende):", err);
+            }
+        }
+
+        function startAppPushWatcher() {
+            if (appPushWatchTimer) clearInterval(appPushWatchTimer);
+            appPushWatchTimer = setInterval(() => {
+                if (pushActive) {
+                    runAppScoreboardPushCheck();
+                }
+            }, 120000);
         }
 
         function switchTab(tabName) {
@@ -869,6 +938,7 @@
                 renderTop30List();
             }
             await loadNbaStandings();
+            await runAppScoreboardPushCheck();
         }
 
         async function loadSingleDateGames(dateStr) {
@@ -1345,10 +1415,14 @@
             });
         }
 
-        document.addEventListener("DOMContentLoaded", () => {
-            registerPushServiceWorker();
+        document.addEventListener("DOMContentLoaded", async () => {
+            await registerPushServiceWorker();
+            startAppPushWatcher();
             selectDateAndLoad(getRelativeIsoDate(-1));
             loadNbaStandings();
+            if (pushActive) {
+                await runAppScoreboardPushCheck();
+            }
         });
     </script>
 </body>
